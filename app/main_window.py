@@ -1,0 +1,329 @@
+"""应用主窗口：整合文件选择、预览、转码与字幕识别。"""
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .core.config import AppConfig
+from .core.ffmpeg_utils import FFmpegPaths, detect_ffmpeg, get_video_duration
+from .core.subtitle import SubtitleWorker, parse_srt
+from .core.transcode import (
+    FORMAT_PRESETS,
+    QUALITY_PRESETS,
+    RESOLUTION_PRESETS,
+    TranscodeWorker,
+)
+from .settings_dialog import SettingsDialog
+from .widgets.video_player import VideoPlayer
+
+_VIDEO_FILTER = (
+    "视频文件 (*.mp4 *.mkv *.mov *.avi *.webm *.flv *.wmv *.m4v);;所有文件 (*.*)"
+)
+
+
+class MainWindow(QMainWindow):
+    """视频处理工具主窗口。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("视频处理工具")
+
+        self._config = AppConfig.load()
+        self._ffmpeg: FFmpegPaths | None = detect_ffmpeg(self._config.ffmpeg_dir)
+        self._input_path: str = ""
+        self._duration: float = 0.0
+        self._has_video = False
+        self._mode: str | None = None  # None / "transcode" / "subtitle"
+        self._transcode_worker: TranscodeWorker | None = None
+        self._subtitle_worker: SubtitleWorker | None = None
+
+        self._build_ui()
+        self._update_controls()
+        self._refresh_ready_status()
+        QTimer.singleShot(0, self._warn_if_no_ffmpeg)
+
+    # ---- UI 构建 -----------------------------------------------------
+    def _build_ui(self) -> None:
+        central = QWidget(self)
+        root = QVBoxLayout(central)
+
+        # 文件选择行
+        file_row = QHBoxLayout()
+        self.path_edit = QLineEdit()
+        self.path_edit.setReadOnly(True)
+        self.path_edit.setPlaceholderText("尚未选择视频文件")
+        self.browse_btn = QPushButton("浏览…")
+        self.browse_btn.clicked.connect(self._on_browse)
+        file_row.addWidget(QLabel("视频文件："))
+        file_row.addWidget(self.path_edit, 1)
+        file_row.addWidget(self.browse_btn)
+        root.addLayout(file_row)
+
+        # 视频预览
+        self.player = VideoPlayer()
+        root.addWidget(self.player, 1)
+
+        # 转码设置
+        transcode_group = QGroupBox("转码设置")
+        transcode_row = QHBoxLayout(transcode_group)
+        self.format_combo = QComboBox()
+        self.format_combo.addItems(list(FORMAT_PRESETS.keys()))
+        self.res_combo = QComboBox()
+        self.res_combo.addItems(list(RESOLUTION_PRESETS.keys()))
+        self.quality_combo = QComboBox()
+        self.quality_combo.addItems(list(QUALITY_PRESETS.keys()))
+        self.quality_combo.setCurrentText("中")
+        transcode_row.addWidget(QLabel("输出格式"))
+        transcode_row.addWidget(self.format_combo)
+        transcode_row.addWidget(QLabel("分辨率"))
+        transcode_row.addWidget(self.res_combo)
+        transcode_row.addWidget(QLabel("质量"))
+        transcode_row.addWidget(self.quality_combo)
+        transcode_row.addStretch(1)
+        root.addWidget(transcode_group)
+
+        # 字幕
+        subtitle_group = QGroupBox("字幕")
+        subtitle_row = QHBoxLayout(subtitle_group)
+        self.gen_sub_btn = QPushButton("生成字幕（语音识别）")
+        self.gen_sub_btn.clicked.connect(self._on_subtitle_clicked)
+        self.show_sub_check = QCheckBox("在预览中显示字幕")
+        self.show_sub_check.toggled.connect(self.player.set_subtitles_enabled)
+        subtitle_row.addWidget(self.gen_sub_btn)
+        subtitle_row.addWidget(self.show_sub_check)
+        subtitle_row.addStretch(1)
+        root.addWidget(subtitle_group)
+
+        # 操作行
+        action_row = QHBoxLayout()
+        self.transcode_btn = QPushButton("开始转码")
+        self.transcode_btn.clicked.connect(self._on_transcode_clicked)
+        self.settings_btn = QPushButton("设置…")
+        self.settings_btn.clicked.connect(self._on_settings)
+        action_row.addWidget(self.transcode_btn)
+        action_row.addWidget(self.settings_btn)
+        action_row.addStretch(1)
+        root.addLayout(action_row)
+
+        # 进度与状态
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        root.addWidget(self.progress_bar)
+
+        self.status_label = QLabel("")
+        root.addWidget(self.status_label)
+
+        self.setCentralWidget(central)
+
+    # ---- 状态管理 ----------------------------------------------------
+    def _update_controls(self) -> None:
+        busy = self._mode is not None
+        ffmpeg_ok = self._ffmpeg is not None
+
+        self.browse_btn.setEnabled(not busy)
+        self.format_combo.setEnabled(not busy)
+        self.res_combo.setEnabled(not busy)
+        self.quality_combo.setEnabled(not busy)
+        self.settings_btn.setEnabled(not busy)
+
+        if self._mode == "transcode":
+            self.transcode_btn.setText("取消转码")
+            self.transcode_btn.setEnabled(True)
+        else:
+            self.transcode_btn.setText("开始转码")
+            self.transcode_btn.setEnabled(self._has_video and ffmpeg_ok and not busy)
+
+        if self._mode == "subtitle":
+            self.gen_sub_btn.setText("取消识别")
+            self.gen_sub_btn.setEnabled(True)
+        else:
+            self.gen_sub_btn.setText("生成字幕（语音识别）")
+            self.gen_sub_btn.setEnabled(self._has_video and ffmpeg_ok and not busy)
+
+        self.show_sub_check.setEnabled(self.player.has_subtitles())
+
+    def _refresh_ready_status(self) -> None:
+        if self._ffmpeg is None:
+            self.status_label.setText("未检测到 FFmpeg，请安装或在设置中指定目录。")
+        else:
+            self.status_label.setText("就绪")
+
+    def _warn_if_no_ffmpeg(self) -> None:
+        if self._ffmpeg is not None:
+            return
+        QMessageBox.warning(
+            self,
+            "未检测到 FFmpeg",
+            "本工具依赖 FFmpeg 进行转码与音频抽取，但未在系统中找到。\n\n"
+            "请任选一种方式安装：\n"
+            "  • winget install Gyan.FFmpeg\n"
+            "  • choco install ffmpeg\n"
+            "  • 从 ffmpeg.org 下载并将其 bin 目录加入 PATH\n\n"
+            "或在「设置」中手动指定 FFmpeg 所在目录。",
+        )
+
+    # ---- 文件选择 ----------------------------------------------------
+    def _on_browse(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择视频文件", "", _VIDEO_FILTER
+        )
+        if not path:
+            return
+        self._input_path = path
+        self._has_video = True
+        self.path_edit.setText(path)
+        self.player.load(path)
+        self.show_sub_check.setChecked(False)
+        self.player.clear_subtitles()
+        self._duration = (
+            get_video_duration(self._ffmpeg.ffprobe, path) if self._ffmpeg else 0.0
+        )
+        self._refresh_ready_status()
+        self._update_controls()
+
+    # ---- 转码 --------------------------------------------------------
+    def _on_transcode_clicked(self) -> None:
+        if self._mode == "transcode":
+            if self._transcode_worker:
+                self._transcode_worker.cancel()
+            return
+        self._start_transcode()
+
+    def _start_transcode(self) -> None:
+        if not self._ffmpeg or not self._input_path:
+            return
+        fmt_key = self.format_combo.currentText()
+        suffix = FORMAT_PRESETS[fmt_key][0]
+        src = Path(self._input_path)
+        default_out = str(src.with_name(f"{src.stem}_transcoded{suffix}"))
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "保存转码结果", default_out, f"视频文件 (*{suffix});;所有文件 (*.*)"
+        )
+        if not out_path:
+            return
+
+        worker = TranscodeWorker(
+            self._ffmpeg.ffmpeg,
+            self._input_path,
+            out_path,
+            fmt_key,
+            self.res_combo.currentText(),
+            self.quality_combo.currentText(),
+            self._duration,
+        )
+        worker.progress.connect(self.progress_bar.setValue)
+        worker.status.connect(self.status_label.setText)
+        worker.finished_ok.connect(self._on_transcode_done)
+        worker.failed.connect(self._on_task_failed)
+        worker.finished.connect(self._on_worker_finished)
+
+        self._transcode_worker = worker
+        self._mode = "transcode"
+        self.progress_bar.setValue(0)
+        self._update_controls()
+        worker.start()
+
+    def _on_transcode_done(self, output_path: str) -> None:
+        QMessageBox.information(self, "完成", f"转码完成：\n{output_path}")
+
+    # ---- 字幕 --------------------------------------------------------
+    def _on_subtitle_clicked(self) -> None:
+        if self._mode == "subtitle":
+            if self._subtitle_worker:
+                self._subtitle_worker.cancel()
+            return
+        self._start_subtitle()
+
+    def _start_subtitle(self) -> None:
+        if not self._ffmpeg or not self._input_path:
+            return
+        if self._config.engine == "api" and not self._config.api_base:
+            QMessageBox.warning(
+                self, "需要配置", "请先在「设置」中填写识别端点地址。"
+            )
+            return
+
+        worker = SubtitleWorker(
+            self._ffmpeg.ffmpeg,
+            self._input_path,
+            self._config,
+            self._duration,
+        )
+        worker.progress.connect(self.progress_bar.setValue)
+        worker.status.connect(self.status_label.setText)
+        worker.busy.connect(self._on_subtitle_busy)
+        worker.finished_ok.connect(self._on_subtitle_done)
+        worker.failed.connect(self._on_task_failed)
+        worker.finished.connect(self._on_worker_finished)
+
+        self._subtitle_worker = worker
+        self._mode = "subtitle"
+        self.progress_bar.setValue(0)
+        self._update_controls()
+        worker.start()
+
+    def _on_subtitle_busy(self, busy: bool) -> None:
+        if busy:
+            self.progress_bar.setRange(0, 0)  # 不确定进度的循环动画
+        else:
+            self.progress_bar.setRange(0, 100)
+
+    def _on_subtitle_done(self, srt_path: str) -> None:
+        try:
+            text = Path(srt_path).read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        self.player.set_subtitles(parse_srt(text))
+        self.show_sub_check.setEnabled(True)
+        self.show_sub_check.setChecked(True)
+        self.player.set_subtitles_enabled(True)
+        QMessageBox.information(self, "完成", f"字幕已生成：\n{srt_path}")
+
+    # ---- 通用任务收尾 ------------------------------------------------
+    def _on_task_failed(self, message: str) -> None:
+        QMessageBox.critical(self, "出错", message)
+
+    def _on_worker_finished(self) -> None:
+        self._mode = None
+        self._transcode_worker = None
+        self._subtitle_worker = None
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self._update_controls()
+        self._refresh_ready_status()
+
+    # ---- 设置 --------------------------------------------------------
+    def _on_settings(self) -> None:
+        dialog = SettingsDialog(self._config, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._config = dialog.result_config()
+            self._config.save()
+            self._ffmpeg = detect_ffmpeg(self._config.ffmpeg_dir)
+            self._refresh_ready_status()
+            self._update_controls()
+
+    # ---- 关闭 --------------------------------------------------------
+    def closeEvent(self, event):  # noqa: N802 - Qt 命名
+        for worker in (self._transcode_worker, self._subtitle_worker):
+            if worker and worker.isRunning():
+                worker.cancel()
+                worker.wait(3000)
+        super().closeEvent(event)
