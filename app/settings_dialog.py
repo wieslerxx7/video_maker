@@ -36,6 +36,7 @@ class SettingsDialog(QDialog):
         self._config = config
 
         self.engine_combo = QComboBox()
+        self.engine_combo.addItem("FunASR 中文（准确率最高）", "funasr")
         self.engine_combo.addItem("本地 Whisper（faster-whisper）", "faster_whisper")
         self.engine_combo.addItem("OpenAI 兼容 API 端点", "api")
         engine_index = self.engine_combo.findData(config.engine)
@@ -45,6 +46,20 @@ class SettingsDialog(QDialog):
         for label, value in _LANGUAGES:
             self.language_combo.addItem(label, value)
         self._select_language(config.language)
+
+        # FunASR 相关
+        self.funasr_model_combo = QComboBox()
+        self.funasr_model_combo.addItem(
+            "Paraformer-zh（推荐，逐句时间戳）", "paraformer-zh"
+        )
+        self.funasr_model_combo.addItem(
+            "SenseVoice-Small（最准，整段无时间戳）", "iic/SenseVoiceSmall"
+        )
+        self.funasr_model_combo.addItem(
+            "Fun-ASR-Nano（多语言，需 GPU）", "FunAudioLLM/Fun-ASR-Nano-2512"
+        )
+        funasr_index = self.funasr_model_combo.findData(config.funasr_model)
+        self.funasr_model_combo.setCurrentIndex(funasr_index if funasr_index >= 0 else 0)
 
         # 本地 Whisper 相关
         self.whisper_model_edit = QLineEdit(config.whisper_model)
@@ -81,6 +96,7 @@ class SettingsDialog(QDialog):
         form = QFormLayout()
         form.addRow("识别引擎", self.engine_combo)
         form.addRow("识别语言", self.language_combo)
+        form.addRow("FunASR 模型", self.funasr_model_combo)
         form.addRow("Whisper 模型", self.whisper_model_edit)
         form.addRow("Whisper 设备", self.whisper_device_combo)
         form.addRow("Whisper 计算类型", self.whisper_compute_combo)
@@ -132,9 +148,11 @@ class SettingsDialog(QDialog):
             whisper_model=self.whisper_model_edit.text().strip() or "small",
             whisper_device=self.whisper_device_combo.currentText(),
             whisper_compute_type=self.whisper_compute_combo.currentText(),
+            funasr_model=self.funasr_model_combo.currentData(),
             api_base=self.api_base_edit.text().strip(),
             api_key=self.api_key_edit.text().strip(),
             model=self.model_edit.text().strip() or "whisper-1",
             language=self.language_combo.currentData(),
             ffmpeg_dir=self.ffmpeg_edit.text().strip(),
+            model_cache_dir=self._config.model_cache_dir,
         )

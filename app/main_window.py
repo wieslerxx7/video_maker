@@ -33,8 +33,14 @@ from .core.transcode import (
 from .settings_dialog import SettingsDialog
 from .widgets.video_player import VideoPlayer
 
-_VIDEO_FILTER = (
-    "视频文件 (*.mp4 *.mkv *.mov *.avi *.webm *.flv *.wmv *.m4v);;所有文件 (*.*)"
+_VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".wmv", ".m4v")
+_AUDIO_EXTS = (".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".wma", ".opus")
+_MEDIA_FILTER = (
+    "媒体文件 (*.mp4 *.mkv *.mov *.avi *.webm *.flv *.wmv *.m4v "
+    "*.mp3 *.wav *.m4a *.aac *.flac *.ogg *.wma *.opus);;"
+    "视频文件 (*.mp4 *.mkv *.mov *.avi *.webm *.flv *.wmv *.m4v);;"
+    "音频文件 (*.mp3 *.wav *.m4a *.aac *.flac *.ogg *.wma *.opus);;"
+    "所有文件 (*.*)"
 )
 
 
@@ -50,6 +56,7 @@ class MainWindow(QMainWindow):
         self._input_path: str = ""
         self._duration: float = 0.0
         self._has_video = False
+        self._is_audio = False
         self._mode: str | None = None  # None / "transcode" / "subtitle"
         self._transcode_worker: TranscodeWorker | None = None
         self._subtitle_worker: SubtitleWorker | None = None
@@ -68,10 +75,10 @@ class MainWindow(QMainWindow):
         file_row = QHBoxLayout()
         self.path_edit = QLineEdit()
         self.path_edit.setReadOnly(True)
-        self.path_edit.setPlaceholderText("尚未选择视频文件")
+        self.path_edit.setPlaceholderText("尚未选择视频或音频文件")
         self.browse_btn = QPushButton("浏览…")
         self.browse_btn.clicked.connect(self._on_browse)
-        file_row.addWidget(QLabel("视频文件："))
+        file_row.addWidget(QLabel("媒体文件："))
         file_row.addWidget(self.path_edit, 1)
         file_row.addWidget(self.browse_btn)
         root.addLayout(file_row)
@@ -156,7 +163,9 @@ class MainWindow(QMainWindow):
             self.gen_sub_btn.setEnabled(True)
         else:
             self.gen_sub_btn.setText("生成字幕（语音识别）")
-            self.gen_sub_btn.setEnabled(self._has_video and ffmpeg_ok and not busy)
+            # 视频或音频均可生成字幕
+            has_input = bool(self._input_path)
+            self.gen_sub_btn.setEnabled(has_input and ffmpeg_ok and not busy)
 
         self.show_sub_check.setEnabled(self.player.has_subtitles())
 
@@ -183,12 +192,13 @@ class MainWindow(QMainWindow):
     # ---- 文件选择 ----------------------------------------------------
     def _on_browse(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择视频文件", "", _VIDEO_FILTER
+            self, "选择视频或音频文件", "", _MEDIA_FILTER
         )
         if not path:
             return
         self._input_path = path
-        self._has_video = True
+        self._is_audio = Path(path).suffix.lower() in _AUDIO_EXTS
+        self._has_video = not self._is_audio
         self.path_edit.setText(path)
         self.player.load(path)
         self.show_sub_check.setChecked(False)

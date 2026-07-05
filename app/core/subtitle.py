@@ -1,10 +1,11 @@
 """字幕语音识别后台线程。
 
-流程：用 ffmpeg 抽取音频 -> 调用本地 OpenAI 兼容的
-``/audio/transcriptions`` 端点 -> 保存为同名 ``.srt`` 文件。
+流程：用 ffmpeg 抽取音频 -> 用所选引擎识别（FunASR / faster-whisper /
+OpenAI 兼容端点）-> 保存为同名 ``.srt`` 文件。
 """
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import tempfile
@@ -188,7 +189,9 @@ class SubtitleWorker(QThread):
         language = None if self.cfg.language == "auto" else self.cfg.language
         self.status.emit("正在识别…")
         try:
-            segments, _info = model.transcribe(audio_path, language=language)
+            segments, _info = model.transcribe(
+                audio_path, language=language, vad_filter=True
+            )
             parts: list[str] = []
             for index, segment in enumerate(segments, start=1):
                 if self._cancelled:
@@ -205,6 +208,110 @@ class SubtitleWorker(QThread):
             self.failed.emit(f"识别过程出错：{exc}")
             return None
 
+        return "\n".join(parts)
+
+    def _transcribe_funasr(self, audio_path: str) -> str | None:
+        """用达摩院 FunASR（默认 SenseVoice）识别，成功返回 SRT 文本。"""
+        if self.cfg.model_cache_dir:
+            os.environ.setdefault("MODELSCOPE_CACHE", self.cfg.model_cache_dir)
+        try:
+            from funasr import AutoModel
+        except ImportError:
+            self.failed.emit(
+                "未安装 FunASR。请先安装：\n"
+                "  pip install torch torchaudio\n"
+                "  pip install funasr"
+            )
+            return None
+
+        model_name = self.cfg.funasr_model
+        device = "cuda:0" if self.cfg.whisper_device == "cuda" else "cpu"
+        model_kwargs = {
+            "model": model_name,
+            "vad_model": "fsmn-vad",
+            "device": device,
+            "disable_update": True,
+        }
+        # Paraformer 需外挂标点模型；SenseVoice 已自带标点
+        if "paraformer" in model_name.lower():
+            model_kwargs["punc_model"] = "ct-punc"
+
+        self.status.emit("正在加载识别模型（首次会下载，请稍候）…")
+        self.busy.emit(True)
+        try:
+            model = AutoModel(**model_kwargs)
+        except Exception as exc:  # 第三方库异常类型多样，统一兜底
+            self.failed.emit(f"加载 FunASR 模型失败：{exc}")
+            return None
+        finally:
+            self.busy.emit(False)
+
+        gen_kwargs: dict = {"input": audio_path, "batch_size_s": 300}
+        if "sensevoice" in model_name.lower():
+            gen_kwargs["use_itn"] = True
+            gen_kwargs["language"] = self.cfg.language or "auto"
+        else:
+            # Paraformer 等自回归模型：输出逐句时间戳，便于生成分段字幕
+            gen_kwargs["sentence_timestamp"] = True
+
+        self.status.emit("正在识别…")
+        self.busy.emit(True)
+        try:
+            results = model.generate(**gen_kwargs)
+        except Exception as exc:  # 解码/识别异常兜底
+            self.failed.emit(f"识别过程出错：{exc}")
+            return None
+        finally:
+            self.busy.emit(False)
+
+        if self._cancelled:
+            return None
+        return self._funasr_to_srt(results)
+
+    def _funasr_to_srt(self, results) -> str:
+        """将 FunASR ``generate()`` 的返回结果转为 SRT 文本。"""
+        try:
+            from funasr.utils.postprocess_utils import (
+                rich_transcription_postprocess as _clean,
+            )
+        except ImportError:
+            def _clean(text: str) -> str:
+                return text
+
+        if not results:
+            return ""
+        item = results[0] if isinstance(results, list) else results
+        segments = item.get("sentence_info") or []
+        parts: list[str] = []
+
+        if segments:
+            index = 0
+            for seg in segments:
+                raw = seg.get("text") or seg.get("sentence") or ""
+                text = _clean(raw).strip()
+                if not text:
+                    continue
+                index += 1
+                start = float(seg.get("start", 0)) / 1000.0
+                end = float(seg.get("end", 0)) / 1000.0
+                if end <= start:
+                    end = start + 2.0
+                parts.append(
+                    f"{index}\n"
+                    f"{_format_timestamp(start)} --> {_format_timestamp(end)}\n"
+                    f"{text}\n"
+                )
+                pct = 20 + int(min(end / self.total_duration, 1.0) * 80)
+                self.progress.emit(pct)
+        else:
+            text = _clean(item.get("text", "")).strip()
+            if text:
+                parts.append(
+                    "1\n"
+                    f"{_format_timestamp(0.0)} --> "
+                    f"{_format_timestamp(self.total_duration)}\n"
+                    f"{text}\n"
+                )
         return "\n".join(parts)
 
     def run(self) -> None:  # noqa: D401 - QThread 入口
@@ -229,6 +336,8 @@ class SubtitleWorker(QThread):
             if self.cfg.engine == "api":
                 self.status.emit("正在调用识别服务…")
                 srt_text = self._transcribe_api(audio_path)
+            elif self.cfg.engine == "funasr":
+                srt_text = self._transcribe_funasr(audio_path)
             else:
                 srt_text = self._transcribe_whisper(audio_path)
             if srt_text is None:

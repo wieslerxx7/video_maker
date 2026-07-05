@@ -1,3 +1,6 @@
 PySide6>=6.6.0
 requests>=2.31.0
 faster-whisper>=1.0.0
+# FunASR 中文识别引擎（准确率最高）；GPU 加速需另装 torch：
+#   pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu124
+funasr>=1.2.0
