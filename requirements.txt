@@ -4,3 +4,5 @@ faster-whisper>=1.0.0
 # FunASR 中文识别引擎（准确率最高）；GPU 加速需另装 torch：
 #   pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu124
 funasr>=1.2.0
+# 屏幕录制捕获系统声音（WASAPI loopback，仅 Windows）
+PyAudioWPatch>=0.2.12; sys_platform == "win32"

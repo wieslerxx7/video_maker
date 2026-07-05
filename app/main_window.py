@@ -17,12 +17,20 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from .core.config import AppConfig
 from .core.ffmpeg_utils import FFmpegPaths, detect_ffmpeg, get_video_duration
+from .core.recorder import (
+    RECORD_FORMATS,
+    RecordWorker,
+    list_dshow_devices,
+    list_wasapi_loopback_devices,
+    list_windows,
+)
 from .core.subtitle import SubtitleWorker, parse_srt
 from .core.transcode import (
     FORMAT_PRESETS,
@@ -31,6 +39,7 @@ from .core.transcode import (
     TranscodeWorker,
 )
 from .settings_dialog import SettingsDialog
+from .widgets.region_selector import RegionSelector
 from .widgets.video_player import VideoPlayer
 
 _VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".wmv", ".m4v")
@@ -57,14 +66,21 @@ class MainWindow(QMainWindow):
         self._duration: float = 0.0
         self._has_video = False
         self._is_audio = False
-        self._mode: str | None = None  # None / "transcode" / "subtitle"
+        self._mode: str | None = None  # None/transcode/subtitle/recording
         self._transcode_worker: TranscodeWorker | None = None
         self._subtitle_worker: SubtitleWorker | None = None
+        self._record_worker: RecordWorker | None = None
+        self._region: tuple[int, int, int, int] | None = None
+        self._region_selector: RegionSelector | None = None
+        self._has_sys_audio = False
+        self._has_mic = False
 
         self._build_ui()
         self._update_controls()
         self._refresh_ready_status()
+        self._on_record_mode_changed()
         QTimer.singleShot(0, self._warn_if_no_ffmpeg)
+        QTimer.singleShot(0, self._populate_audio_devices)
 
     # ---- UI 构建 -----------------------------------------------------
     def _build_ui(self) -> None:
@@ -118,6 +134,70 @@ class MainWindow(QMainWindow):
         subtitle_row.addStretch(1)
         root.addWidget(subtitle_group)
 
+        # 屏幕录制
+        record_group = QGroupBox("屏幕录制")
+        record_outer = QVBoxLayout(record_group)
+
+        mode_row = QHBoxLayout()
+        self.record_mode_combo = QComboBox()
+        self.record_mode_combo.addItem("全屏", "fullscreen")
+        self.record_mode_combo.addItem("选定区域", "region")
+        self.record_mode_combo.addItem("特定应用窗口", "window")
+        self.record_mode_combo.currentIndexChanged.connect(self._on_record_mode_changed)
+        self.select_region_btn = QPushButton("选择区域…")
+        self.select_region_btn.clicked.connect(self._on_select_region)
+        self.region_label = QLabel("未选择")
+        self.window_combo = QComboBox()
+        self.window_combo.setMinimumWidth(160)
+        self.refresh_windows_btn = QPushButton("刷新")
+        self.refresh_windows_btn.clicked.connect(self._refresh_windows)
+        mode_row.addWidget(QLabel("模式"))
+        mode_row.addWidget(self.record_mode_combo)
+        mode_row.addWidget(self.select_region_btn)
+        mode_row.addWidget(self.region_label)
+        mode_row.addWidget(self.window_combo, 1)
+        mode_row.addWidget(self.refresh_windows_btn)
+        mode_row.addStretch(1)
+        record_outer.addLayout(mode_row)
+
+        audio_row = QHBoxLayout()
+        self.sys_audio_check = QCheckBox("系统声音")
+        self.sys_audio_combo = QComboBox()
+        self.sys_audio_combo.setMinimumWidth(160)
+        self.sys_audio_check.toggled.connect(self._update_controls)
+        self.mic_check = QCheckBox("麦克风")
+        self.mic_combo = QComboBox()
+        self.mic_combo.setMinimumWidth(160)
+        self.mic_check.toggled.connect(self._update_controls)
+        audio_row.addWidget(self.sys_audio_check)
+        audio_row.addWidget(self.sys_audio_combo, 1)
+        audio_row.addWidget(self.mic_check)
+        audio_row.addWidget(self.mic_combo, 1)
+        record_outer.addLayout(audio_row)
+
+        param_row = QHBoxLayout()
+        self.fps_spin = QSpinBox()
+        self.fps_spin.setRange(1, 60)
+        self.fps_spin.setValue(30)
+        self.record_format_combo = QComboBox()
+        self.record_format_combo.addItems(list(RECORD_FORMATS.keys()))
+        self.cursor_check = QCheckBox("录制鼠标")
+        self.cursor_check.setChecked(True)
+        self.record_time_label = QLabel("00:00")
+        self.record_btn = QPushButton("开始录制")
+        self.record_btn.clicked.connect(self._on_record_clicked)
+        param_row.addWidget(QLabel("帧率"))
+        param_row.addWidget(self.fps_spin)
+        param_row.addWidget(QLabel("格式"))
+        param_row.addWidget(self.record_format_combo)
+        param_row.addWidget(self.cursor_check)
+        param_row.addStretch(1)
+        param_row.addWidget(self.record_time_label)
+        param_row.addWidget(self.record_btn)
+        record_outer.addLayout(param_row)
+
+        root.addWidget(record_group)
+
         # 操作行
         action_row = QHBoxLayout()
         self.transcode_btn = QPushButton("开始转码")
@@ -168,6 +248,30 @@ class MainWindow(QMainWindow):
             self.gen_sub_btn.setEnabled(has_input and ffmpeg_ok and not busy)
 
         self.show_sub_check.setEnabled(self.player.has_subtitles())
+
+        # 录制控件
+        can_edit = not busy
+        self.record_mode_combo.setEnabled(can_edit)
+        self.select_region_btn.setEnabled(can_edit)
+        self.window_combo.setEnabled(can_edit)
+        self.refresh_windows_btn.setEnabled(can_edit)
+        self.sys_audio_check.setEnabled(can_edit and self._has_sys_audio)
+        self.sys_audio_combo.setEnabled(
+            can_edit and self._has_sys_audio and self.sys_audio_check.isChecked()
+        )
+        self.mic_check.setEnabled(can_edit and self._has_mic)
+        self.mic_combo.setEnabled(
+            can_edit and self._has_mic and self.mic_check.isChecked()
+        )
+        self.fps_spin.setEnabled(can_edit)
+        self.record_format_combo.setEnabled(can_edit)
+        self.cursor_check.setEnabled(can_edit)
+        if self._mode == "recording":
+            self.record_btn.setText("停止录制")
+            self.record_btn.setEnabled(True)
+        else:
+            self.record_btn.setText("开始录制")
+            self.record_btn.setEnabled(ffmpeg_ok and not busy)
 
     def _refresh_ready_status(self) -> None:
         if self._ffmpeg is None:
@@ -315,10 +419,169 @@ class MainWindow(QMainWindow):
         self._mode = None
         self._transcode_worker = None
         self._subtitle_worker = None
+        self._record_worker = None
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self._update_controls()
         self._refresh_ready_status()
+
+    # ---- 屏幕录制 ----------------------------------------------------
+    def _populate_audio_devices(self) -> None:
+        if not self._ffmpeg:
+            return
+        # 麦克风用 dshow 设备；系统声音用 WASAPI loopback 设备
+        dshow_devices, _ = list_dshow_devices(self._ffmpeg.ffmpeg)
+        loopback_devices = list_wasapi_loopback_devices()
+        self.mic_combo.clear()
+        self.mic_combo.addItems(dshow_devices)
+        self._has_mic = bool(dshow_devices)
+        self.sys_audio_combo.clear()
+        self.sys_audio_combo.addItems(loopback_devices)
+        self._has_sys_audio = bool(loopback_devices)
+        if self._has_sys_audio:
+            self.sys_audio_check.setToolTip(
+                "通过 WASAPI 捕获系统声音（无需启用立体声混音或安装虚拟声卡）。"
+            )
+        else:
+            self.sys_audio_check.setChecked(False)
+            self.sys_audio_check.setToolTip("未检测到可用的系统声音（WASAPI）设备。")
+        if not self._has_mic:
+            self.mic_check.setChecked(False)
+        self._update_controls()
+
+    def _refresh_windows(self) -> None:
+        current = self.window_combo.currentText()
+        self.window_combo.clear()
+        self.window_combo.addItems(list_windows())
+        if current:
+            index = self.window_combo.findText(current)
+            if index >= 0:
+                self.window_combo.setCurrentIndex(index)
+
+    def _on_record_mode_changed(self) -> None:
+        mode = self.record_mode_combo.currentData()
+        is_region = mode == "region"
+        is_window = mode == "window"
+        self.select_region_btn.setVisible(is_region)
+        self.region_label.setVisible(is_region)
+        self.window_combo.setVisible(is_window)
+        self.refresh_windows_btn.setVisible(is_window)
+        if is_window:
+            self._refresh_windows()
+        self._update_controls()
+
+    def _on_select_region(self) -> None:
+        selector = RegionSelector(self)
+        selector.selected.connect(self._on_region_selected)
+        self._region_selector = selector  # 保持引用，避免被回收
+        selector.show()
+        selector.raise_()
+        selector.activateWindow()
+
+    def _on_region_selected(self, x: int, y: int, width: int, height: int) -> None:
+        self._region = (x, y, width, height)
+        self.region_label.setText(f"{width}×{height} @ ({x},{y})")
+
+    def _on_record_clicked(self) -> None:
+        if self._mode == "recording":
+            if self._record_worker:
+                self._record_worker.stop()
+            return
+        self._start_recording()
+
+    def _start_recording(self) -> None:
+        if not self._ffmpeg:
+            return
+        mode = self.record_mode_combo.currentData()
+        if mode == "region" and self._region is None:
+            QMessageBox.warning(
+                self, "需要选择区域", "请先点「选择区域…」框选录制范围。"
+            )
+            return
+        window_title = ""
+        if mode == "window":
+            window_title = self.window_combo.currentText()
+            if not window_title:
+                QMessageBox.warning(
+                    self, "需要选择窗口", "请选择要录制的应用窗口。"
+                )
+                return
+
+        fmt_key = self.record_format_combo.currentText()
+        suffix, vcodec, acodec = RECORD_FORMATS[fmt_key]
+        default_out = str(Path.home() / f"录屏{suffix}")
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "保存录制文件", default_out,
+            f"媒体文件 (*{suffix});;所有文件 (*.*)",
+        )
+        if not out_path:
+            return
+
+        mic_dev = ""
+        if self.mic_check.isChecked() and self.mic_combo.currentText():
+            mic_dev = self.mic_combo.currentText()
+        record_system_audio = (
+            self.sys_audio_check.isChecked()
+            and bool(self.sys_audio_combo.currentText())
+        )
+        system_audio_name = (
+            self.sys_audio_combo.currentText() if record_system_audio else ""
+        )
+
+        video_args = dict(
+            mode=mode,
+            region=self._region,
+            window_title=window_title,
+            framerate=self.fps_spin.value(),
+            draw_mouse=self.cursor_check.isChecked(),
+            vcodec=vcodec,
+            acodec=acodec,
+            mic_device=mic_dev,
+        )
+
+        worker = RecordWorker(
+            self._ffmpeg.ffmpeg,
+            out_path,
+            video_args=video_args,
+            record_system_audio=record_system_audio,
+            system_audio_name=system_audio_name,
+        )
+        worker.status.connect(self.status_label.setText)
+        worker.elapsed.connect(self._on_record_elapsed)
+        worker.finished_ok.connect(self._on_record_done)
+        worker.failed.connect(self._on_task_failed)
+        worker.finished.connect(self._on_worker_finished)
+
+        self._record_worker = worker
+        self._mode = "recording"
+        self.progress_bar.setRange(0, 0)  # 录制中用忙碌动画
+        self.record_time_label.setText("00:00")
+        self._update_controls()
+        worker.start()
+
+    def _on_record_elapsed(self, secs: int) -> None:
+        minutes, seconds = divmod(secs, 60)
+        self.record_time_label.setText(f"{minutes:02d}:{seconds:02d}")
+
+    def _on_record_done(self, output_path: str) -> None:
+        answer = QMessageBox.question(
+            self,
+            "录制完成",
+            f"录制已保存：\n{output_path}\n\n是否加载到预览？",
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._input_path = output_path
+            self._is_audio = False
+            self._has_video = True
+            self.path_edit.setText(output_path)
+            self.player.load(output_path)
+            self.show_sub_check.setChecked(False)
+            self.player.clear_subtitles()
+            self._duration = (
+                get_video_duration(self._ffmpeg.ffprobe, output_path)
+                if self._ffmpeg else 0.0
+            )
+            self._update_controls()
 
     # ---- 设置 --------------------------------------------------------
     def _on_settings(self) -> None:
@@ -332,6 +595,9 @@ class MainWindow(QMainWindow):
 
     # ---- 关闭 --------------------------------------------------------
     def closeEvent(self, event):  # noqa: N802 - Qt 命名
+        if self._record_worker and self._record_worker.isRunning():
+            self._record_worker.stop()
+            self._record_worker.wait(8000)
         for worker in (self._transcode_worker, self._subtitle_worker):
             if worker and worker.isRunning():
                 worker.cancel()
