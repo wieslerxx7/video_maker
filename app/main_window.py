@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -27,6 +28,7 @@ from .core.ffmpeg_utils import FFmpegPaths, detect_ffmpeg, get_video_duration
 from .core.recorder import (
     RECORD_FORMATS,
     RecordWorker,
+    get_window_rect,
     list_dshow_devices,
     list_wasapi_loopback_devices,
     list_windows,
@@ -39,6 +41,9 @@ from .core.transcode import (
     TranscodeWorker,
 )
 from .settings_dialog import SettingsDialog
+from .widgets.countdown_overlay import CountdownOverlay
+from .widgets.recording_border import RecordingBorder
+from .widgets.recording_controls import RecordingControlBar
 from .widgets.region_selector import RegionSelector
 from .widgets.video_player import VideoPlayer
 
@@ -74,6 +79,11 @@ class MainWindow(QMainWindow):
         self._region_selector: RegionSelector | None = None
         self._has_sys_audio = False
         self._has_mic = False
+        self._record_bar: RecordingControlBar | None = None
+        self._record_border: RecordingBorder | None = None
+        self._countdown: CountdownOverlay | None = None
+        self._pending_record: dict | None = None
+        self._record_minimized = False
 
         self._build_ui()
         self._update_controls()
@@ -162,15 +172,12 @@ class MainWindow(QMainWindow):
 
         audio_row = QHBoxLayout()
         self.sys_audio_check = QCheckBox("系统声音")
-        self.sys_audio_combo = QComboBox()
-        self.sys_audio_combo.setMinimumWidth(160)
         self.sys_audio_check.toggled.connect(self._update_controls)
         self.mic_check = QCheckBox("麦克风")
         self.mic_combo = QComboBox()
         self.mic_combo.setMinimumWidth(160)
         self.mic_check.toggled.connect(self._update_controls)
         audio_row.addWidget(self.sys_audio_check)
-        audio_row.addWidget(self.sys_audio_combo, 1)
         audio_row.addWidget(self.mic_check)
         audio_row.addWidget(self.mic_combo, 1)
         record_outer.addLayout(audio_row)
@@ -256,9 +263,6 @@ class MainWindow(QMainWindow):
         self.window_combo.setEnabled(can_edit)
         self.refresh_windows_btn.setEnabled(can_edit)
         self.sys_audio_check.setEnabled(can_edit and self._has_sys_audio)
-        self.sys_audio_combo.setEnabled(
-            can_edit and self._has_sys_audio and self.sys_audio_check.isChecked()
-        )
         self.mic_check.setEnabled(can_edit and self._has_mic)
         self.mic_combo.setEnabled(
             can_edit and self._has_mic and self.mic_check.isChecked()
@@ -413,9 +417,11 @@ class MainWindow(QMainWindow):
 
     # ---- 通用任务收尾 ------------------------------------------------
     def _on_task_failed(self, message: str) -> None:
+        self._teardown_record_ui()
         QMessageBox.critical(self, "出错", message)
 
     def _on_worker_finished(self) -> None:
+        self._teardown_record_ui()
         self._mode = None
         self._transcode_worker = None
         self._subtitle_worker = None
@@ -429,15 +435,12 @@ class MainWindow(QMainWindow):
     def _populate_audio_devices(self) -> None:
         if not self._ffmpeg:
             return
-        # 麦克风用 dshow 设备；系统声音用 WASAPI loopback 设备
+        # 麦克风用 dshow 设备；系统声音用默认扬声器的 WASAPI loopback
         dshow_devices, _ = list_dshow_devices(self._ffmpeg.ffmpeg)
-        loopback_devices = list_wasapi_loopback_devices()
         self.mic_combo.clear()
         self.mic_combo.addItems(dshow_devices)
         self._has_mic = bool(dshow_devices)
-        self.sys_audio_combo.clear()
-        self.sys_audio_combo.addItems(loopback_devices)
-        self._has_sys_audio = bool(loopback_devices)
+        self._has_sys_audio = bool(list_wasapi_loopback_devices())
         if self._has_sys_audio:
             self.sys_audio_check.setToolTip(
                 "通过 WASAPI 捕获系统声音（无需启用立体声混音或安装虚拟声卡）。"
@@ -490,7 +493,7 @@ class MainWindow(QMainWindow):
         self._start_recording()
 
     def _start_recording(self) -> None:
-        if not self._ffmpeg:
+        if not self._ffmpeg or self._countdown is not None:
             return
         mode = self.record_mode_combo.currentData()
         if mode == "region" and self._region is None:
@@ -520,13 +523,8 @@ class MainWindow(QMainWindow):
         mic_dev = ""
         if self.mic_check.isChecked() and self.mic_combo.currentText():
             mic_dev = self.mic_combo.currentText()
-        record_system_audio = (
-            self.sys_audio_check.isChecked()
-            and bool(self.sys_audio_combo.currentText())
-        )
-        system_audio_name = (
-            self.sys_audio_combo.currentText() if record_system_audio else ""
-        )
+        record_system_audio = self.sys_audio_check.isChecked()
+        system_audio_name = ""  # 空名称表示使用默认扬声器的 loopback
 
         video_args = dict(
             mode=mode,
@@ -538,13 +536,47 @@ class MainWindow(QMainWindow):
             acodec=acodec,
             mic_device=mic_dev,
         )
-
-        worker = RecordWorker(
-            self._ffmpeg.ffmpeg,
-            out_path,
+        self._pending_record = dict(
+            out_path=out_path,
             video_args=video_args,
             record_system_audio=record_system_audio,
             system_audio_name=system_audio_name,
+            mode=mode,
+            region=self._region,
+            window_title=window_title,
+        )
+        self._start_countdown()
+
+    def _start_countdown(self) -> None:
+        """录制前显示 3-2-1 倒计时，结束后正式开始录制。"""
+        overlay = CountdownOverlay(3, screen=self._recording_screen())
+        overlay.finished.connect(self._launch_recording)
+        self._countdown = overlay
+        self.record_btn.setEnabled(False)  # 倒计时期间禁止重复触发
+        overlay.start()
+
+    def _recording_screen(self):
+        """返回录制目标所在的屏幕（区域取其左上角所在屏，否则主屏）。"""
+        if self._region is not None:
+            x, y, _, _ = self._region
+            screen = QGuiApplication.screenAt(QPoint(x, y))
+            if screen is not None:
+                return screen
+        return QGuiApplication.primaryScreen()
+
+    def _launch_recording(self) -> None:
+        self._countdown = None
+        params = self._pending_record
+        if params is None:
+            self._update_controls()
+            return
+
+        worker = RecordWorker(
+            self._ffmpeg.ffmpeg,
+            params["out_path"],
+            video_args=params["video_args"],
+            record_system_audio=params["record_system_audio"],
+            system_audio_name=params["system_audio_name"],
         )
         worker.status.connect(self.status_label.setText)
         worker.elapsed.connect(self._on_record_elapsed)
@@ -557,13 +589,74 @@ class MainWindow(QMainWindow):
         self.progress_bar.setRange(0, 0)  # 录制中用忙碌动画
         self.record_time_label.setText("00:00")
         self._update_controls()
+
+        self._show_record_border(params)
+
+        bar = RecordingControlBar()
+        bar.pause_toggled.connect(self._on_record_pause_toggled)
+        bar.stop_clicked.connect(self._on_record_stop_clicked)
+        self._record_bar = bar
+        bar.show_at_bottom_center()
+
+        # 让主窗口让位，仅保留悬浮控制条
+        self._record_minimized = True
+        self.showMinimized()
+
         worker.start()
+
+    def _show_record_border(self, params: dict) -> None:
+        """在录制区域外沿显示闪烁红框（全屏模式不显示）。"""
+        mode = params["mode"]
+        rect = None
+        if mode == "region":
+            rect = params["region"]
+        elif mode == "window" and params["window_title"]:
+            rect = get_window_rect(params["window_title"])
+        if not rect:
+            return
+        x, y, width, height = rect
+        border = RecordingBorder(x, y, width, height)
+        self._record_border = border
+        border.show()
+
+    def _on_record_pause_toggled(self, paused: bool) -> None:
+        if self._record_worker:
+            if paused:
+                self._record_worker.pause()
+            else:
+                self._record_worker.resume()
+        if self._record_border:
+            self._record_border.set_paused(paused)
+        self.status_label.setText("已暂停" if paused else "正在录制…")
+
+    def _on_record_stop_clicked(self) -> None:
+        if self._record_bar:
+            self._record_bar.set_stopping()
+        if self._record_worker:
+            self._record_worker.stop()
+
+    def _teardown_record_ui(self) -> None:
+        """关闭录制悬浮条与红框，并在需要时恢复主窗口（可重复调用）。"""
+        if self._record_bar is not None:
+            self._record_bar.close()
+            self._record_bar = None
+        if self._record_border is not None:
+            self._record_border.close_border()
+            self._record_border = None
+        if self._record_minimized:
+            self._record_minimized = False
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
 
     def _on_record_elapsed(self, secs: int) -> None:
         minutes, seconds = divmod(secs, 60)
         self.record_time_label.setText(f"{minutes:02d}:{seconds:02d}")
+        if self._record_bar:
+            self._record_bar.set_elapsed(secs)
 
     def _on_record_done(self, output_path: str) -> None:
+        self._teardown_record_ui()
         answer = QMessageBox.question(
             self,
             "录制完成",
@@ -595,6 +688,10 @@ class MainWindow(QMainWindow):
 
     # ---- 关闭 --------------------------------------------------------
     def closeEvent(self, event):  # noqa: N802 - Qt 命名
+        if self._countdown is not None:
+            self._countdown.close()
+            self._countdown = None
+        self._teardown_record_ui()
         if self._record_worker and self._record_worker.isRunning():
             self._record_worker.stop()
             self._record_worker.wait(8000)

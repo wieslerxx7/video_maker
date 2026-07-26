@@ -101,6 +101,24 @@ def list_windows() -> list[str]:
     return titles
 
 
+def get_window_rect(title: str) -> tuple[int, int, int, int] | None:
+    """返回指定标题窗口的屏幕矩形 ``(x, y, w, h)``；失败返回 ``None``。"""
+    if not title or not hasattr(ctypes, "windll"):
+        return None
+    user32 = ctypes.windll.user32
+    hwnd = user32.FindWindowW(None, title)
+    if not hwnd:
+        return None
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return None
+    width = rect.right - rect.left
+    height = rect.bottom - rect.top
+    if width <= 0 or height <= 0:
+        return None
+    return rect.left, rect.top, width, height
+
+
 def build_record_cmd(
     ffmpeg: str,
     output_path: str,
@@ -276,6 +294,32 @@ def build_merge_cmd(
     return cmd
 
 
+def build_concat_cmd(ffmpeg: str, list_file: str, output_path: str) -> list[str]:
+    """用 concat demuxer 无损拼接同参数的分段（``-c copy``）。"""
+    return [
+        ffmpeg, "-y", "-f", "concat", "-safe", "0",
+        "-i", list_file, "-c", "copy", output_path,
+    ]
+
+
+def build_reencode_concat_cmd(
+    ffmpeg: str, segments: list[str], output_path: str, vcodec: str = "libx264"
+) -> list[str]:
+    """回退方案：用 concat 滤镜重编码拼接（仅视频），确保成功出片。"""
+    cmd = [ffmpeg, "-y"]
+    for seg in segments:
+        cmd += ["-i", seg]
+    streams = "".join(f"[{i}:v]" for i in range(len(segments)))
+    cmd += [
+        "-filter_complex",
+        f"{streams}concat=n={len(segments)}:v=1:a=0[v]",
+        "-map", "[v]",
+        "-c:v", vcodec, "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        output_path,
+    ]
+    return cmd
+
+
 class RecordWorker(QThread):
     """在后台线程执行屏幕录制；系统声音经 WASAPI 捕获后与画面合并。"""
 
@@ -301,12 +345,25 @@ class RecordWorker(QThread):
         self._record_system_audio = record_system_audio
         self._system_audio_name = system_audio_name
         self._has_mic = bool(video_args.get("mic_device"))
+        self._acodec = video_args.get("acodec", "aac")
         self._proc: subprocess.Popen | None = None
         self._stop = False
+        self._paused = False
+        self._active_secs = 0.0          # 已录制的“有效”时长（暂停不计）
+        self._segments: list[str] = []   # 已完成的分段文件
+        self._audio_note = ""            # 系统声音失败时的提示
 
     def stop(self) -> None:
         """请求停止录制（向 ffmpeg 发送 'q' 以写入文件尾）。"""
         self._stop = True
+
+    def pause(self) -> None:
+        """暂停录制：结束当前分段，等待继续或停止。"""
+        self._paused = True
+
+    def resume(self) -> None:
+        """继续录制：开启新的分段。"""
+        self._paused = False
 
     def _terminate_process(self) -> None:
         proc = self._proc
@@ -342,14 +399,14 @@ class RecordWorker(QThread):
             self.failed.emit(f"无法启动 ffmpeg：{exc}")
             return False
 
-    def _record_loop(self) -> None:
+    def _segment_loop(self, seg_start: float) -> None:
+        """录制当前分段，直到暂停/停止/进程退出。"""
         self.status.emit("正在录制…")
-        start = time.monotonic()
         last_secs = -1
         while self._proc.poll() is None:
-            if self._stop:
+            if self._stop or self._paused:
                 break
-            secs = int(time.monotonic() - start)
+            secs = int(self._active_secs + (time.monotonic() - seg_start))
             if secs != last_secs:
                 self.elapsed.emit(secs)
                 last_secs = secs
@@ -374,83 +431,93 @@ class RecordWorker(QThread):
                 pass
 
     def run(self) -> None:  # noqa: D401 - QThread 入口
-        if self._record_system_audio:
-            self._run_with_system_audio()
-        else:
-            self._run_video_only()
-
-    def _run_video_only(self) -> None:
-        err_file = tempfile.TemporaryFile(
-            mode="w+", encoding="utf-8", errors="replace"
-        )
-        err_text = ""
-        try:
-            if not self._start_video(self._output_path, err_file):
+        seg_index = 0
+        last_err = ""
+        while not self._stop:
+            if self._paused:
+                time.sleep(0.05)
+                continue
+            seg_index += 1
+            produced, last_err = self._record_segment(seg_index)
+            if not produced and not self._segments:
+                self.failed.emit("录制未生成有效视频。\n" + last_err[-800:])
                 return
-            self._record_loop()
-            err_text = self._read_err(err_file)
-        finally:
-            err_file.close()
+            if self._stop:
+                break
+            # 暂停中：等待继续或停止
+            while self._paused and not self._stop:
+                time.sleep(0.05)
+        self._finalize(last_err)
 
-        if os.path.exists(self._output_path) and os.path.getsize(self._output_path) > 0:
-            self.finished_ok.emit(self._output_path)
-        else:
-            self.failed.emit(
-                "录制未生成有效文件，请检查录制设置。\n" + err_text[-800:]
-            )
+    def _record_segment(self, index: int) -> tuple[bool, str]:
+        """录制一个分段并生成布局统一的 mp4，追加到 ``self._segments``。
 
-    def _run_with_system_audio(self) -> None:
-        temp_video = self._output_path + ".rec_video.mp4"
-        sys_wav = self._output_path + ".rec_sys.wav"
-        audio = _SystemAudioRecorder(sys_wav, self._system_audio_name)
+        返回 ``(是否产出有效分段, ffmpeg 错误文本)``。
+        """
+        temp_video = f"{self._output_path}.seg{index}.video.mp4"
+        sys_wav = f"{self._output_path}.seg{index}.sys.wav"
+        use_sys = self._record_system_audio
+        audio = (
+            _SystemAudioRecorder(sys_wav, self._system_audio_name)
+            if use_sys else None
+        )
         err_file = tempfile.TemporaryFile(
             mode="w+", encoding="utf-8", errors="replace"
         )
         err_text = ""
         try:
-            audio.start()  # 先启动音频，尽量与画面对齐
+            if audio is not None:
+                audio.start()  # 先启动音频，尽量与画面对齐
             if not self._start_video(temp_video, err_file):
+                if audio is not None:
+                    audio.stop()
+                    audio.join(timeout=5)
+                return False, ""
+            seg_start = time.monotonic()
+            self._segment_loop(seg_start)
+            self._active_secs += time.monotonic() - seg_start
+            if audio is not None:
                 audio.stop()
                 audio.join(timeout=5)
-                return
-            self._record_loop()
-            audio.stop()
-            audio.join(timeout=5)
             err_text = self._read_err(err_file)
         finally:
             err_file.close()
 
-        video_ok = os.path.exists(temp_video) and os.path.getsize(temp_video) > 0
-        if not video_ok:
+        if not (os.path.exists(temp_video) and os.path.getsize(temp_video) > 0):
             self._cleanup(temp_video, sys_wav)
-            self.failed.emit("录制未生成有效视频。\n" + err_text[-800:])
-            return
+            return False, err_text
 
-        audio_ok = (
-            not audio.error
-            and os.path.exists(sys_wav)
-            and os.path.getsize(sys_wav) > 0
-        )
-        if not audio_ok:
-            # 系统声音失败：保留无声画面作为兜底，并提示原因
-            try:
-                os.replace(temp_video, self._output_path)
-            except OSError:
-                pass
-            self._cleanup(sys_wav)
-            self.failed.emit(
-                f"系统声音录制失败（已保存无声视频）：{audio.error or '无音频数据'}"
+        if use_sys:
+            audio_ok = (
+                audio is not None
+                and not audio.error
+                and os.path.exists(sys_wav)
+                and os.path.getsize(sys_wav) > 0
             )
-            return
+            if audio_ok:
+                seg_out = f"{self._output_path}.seg{index}.mp4"
+                self.status.emit("正在合并音视频…")
+                if self._merge_segment(temp_video, sys_wav, seg_out):
+                    self._cleanup(temp_video, sys_wav)
+                    self._segments.append(seg_out)
+                    return True, err_text
+                self._cleanup(seg_out)
+            # 系统声音失败：记录提示；后续分段不再尝试，保持各段音轨一致
+            if not self._audio_note:
+                self._audio_note = (audio.error if audio else "") or "无音频数据"
+            self._record_system_audio = False
+            self._cleanup(sys_wav)
 
-        self.status.emit("正在合并音视频…")
-        merge_cmd = build_merge_cmd(
-            self._ffmpeg, temp_video, sys_wav, self._has_mic,
-            self._output_path, self._video_args.get("acodec", "aac"),
+        self._segments.append(temp_video)
+        return True, err_text
+
+    def _merge_segment(self, video: str, sys_wav: str, seg_out: str) -> bool:
+        cmd = build_merge_cmd(
+            self._ffmpeg, video, sys_wav, self._has_mic, seg_out, self._acodec
         )
         try:
             result = subprocess.run(
-                merge_cmd,
+                cmd,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -458,15 +525,78 @@ class RecordWorker(QThread):
                 timeout=180,
                 **no_window_kwargs(),
             )
-        except (OSError, subprocess.SubprocessError) as exc:
-            self._cleanup(temp_video, sys_wav)
-            self.failed.emit(f"合并音视频失败：{exc}")
-            return
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return (
+            result.returncode == 0
+            and os.path.exists(seg_out)
+            and os.path.getsize(seg_out) > 0
+        )
 
-        if result.returncode != 0 or not os.path.exists(self._output_path):
-            self._cleanup(temp_video, sys_wav)
-            self.failed.emit("合并音视频失败：\n" + (result.stderr or "")[-800:])
+    def _finalize(self, last_err: str) -> None:
+        if not self._segments:
+            self.failed.emit("录制未生成有效视频。\n" + last_err[-800:])
             return
-
-        self._cleanup(temp_video, sys_wav)
+        self.status.emit("正在整理录制文件…")
+        if not self._assemble_output():
+            self.failed.emit("合并录制分段失败。")
+            return
+        if self._audio_note:
+            self.failed.emit(
+                f"系统声音录制失败（已保存视频）：{self._audio_note}"
+            )
+            return
         self.finished_ok.emit(self._output_path)
+
+    def _assemble_output(self) -> bool:
+        segments = self._segments
+        if len(segments) == 1:
+            try:
+                os.replace(segments[0], self._output_path)
+                return True
+            except OSError:
+                return False
+
+        list_file = f"{self._output_path}.concat.txt"
+        try:
+            with open(list_file, "w", encoding="utf-8") as handle:
+                for seg in segments:
+                    path = os.path.abspath(seg).replace("\\", "/")
+                    handle.write(f"file '{path}'\n")
+        except OSError:
+            return False
+
+        success = self._run_concat(
+            build_concat_cmd(self._ffmpeg, list_file, self._output_path),
+            timeout=300,
+        )
+        if not success:
+            # 回退：重编码拼接（仅视频），确保总能出片
+            success = self._run_concat(
+                build_reencode_concat_cmd(
+                    self._ffmpeg, segments, self._output_path,
+                    self._video_args.get("vcodec", "libx264"),
+                ),
+                timeout=600,
+            )
+        self._cleanup(list_file, *segments)
+        return success
+
+    def _run_concat(self, cmd: list[str], timeout: int) -> bool:
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                **no_window_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return (
+            result.returncode == 0
+            and os.path.exists(self._output_path)
+            and os.path.getsize(self._output_path) > 0
+        )
