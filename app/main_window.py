@@ -1,6 +1,7 @@
 """应用主窗口：整合文件选择、预览、转码与字幕识别。"""
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, Qt, QTimer
@@ -130,6 +131,9 @@ class MainWindow(QMainWindow):
         transcode_row.addWidget(QLabel("质量"))
         transcode_row.addWidget(self.quality_combo)
         transcode_row.addStretch(1)
+        self.transcode_btn = QPushButton("开始转码")
+        self.transcode_btn.clicked.connect(self._on_transcode_clicked)
+        transcode_row.addWidget(self.transcode_btn)
         root.addWidget(transcode_group)
 
         # 字幕
@@ -207,12 +211,12 @@ class MainWindow(QMainWindow):
 
         # 操作行
         action_row = QHBoxLayout()
-        self.transcode_btn = QPushButton("开始转码")
-        self.transcode_btn.clicked.connect(self._on_transcode_clicked)
         self.settings_btn = QPushButton("设置…")
         self.settings_btn.clicked.connect(self._on_settings)
-        action_row.addWidget(self.transcode_btn)
+        self.about_btn = QPushButton("关于与许可")
+        self.about_btn.clicked.connect(self._on_about)
         action_row.addWidget(self.settings_btn)
+        action_row.addWidget(self.about_btn)
         action_row.addStretch(1)
         root.addLayout(action_row)
 
@@ -280,6 +284,8 @@ class MainWindow(QMainWindow):
     def _refresh_ready_status(self) -> None:
         if self._ffmpeg is None:
             self.status_label.setText("未检测到 FFmpeg，请安装或在设置中指定目录。")
+        elif getattr(sys, "frozen", False) and self._config.engine != "api":
+            self.status_label.setText("就绪；字幕识别需在「设置」中配置 API 端点。")
         else:
             self.status_label.setText("就绪")
 
@@ -372,6 +378,13 @@ class MainWindow(QMainWindow):
 
     def _start_subtitle(self) -> None:
         if not self._ffmpeg or not self._input_path:
+            return
+        if getattr(sys, "frozen", False) and self._config.engine != "api":
+            QMessageBox.warning(
+                self, "需要配置",
+                "此单文件版不包含本地识别引擎。\n"
+                "请在「设置」中配置 API 识别端点后使用字幕功能。",
+            )
             return
         if self._config.engine == "api" and not self._config.api_base:
             QMessageBox.warning(
@@ -685,6 +698,17 @@ class MainWindow(QMainWindow):
             self._ffmpeg = detect_ffmpeg(self._config.ffmpeg_dir)
             self._refresh_ready_status()
             self._update_controls()
+
+    def _on_about(self) -> None:
+        QMessageBox.information(
+            self, "关于与许可",
+            "本程序使用 PySide6/Qt 和 FFmpeg。默认单文件版内置的 FFmpeg "
+            "包含 libx264，采用 GPL 许可。\n\n"
+            "FFmpeg 许可：https://ffmpeg.org/legal.html\n"
+            "默认 FFmpeg 构建及源码：https://github.com/shaka-project/static-ffmpeg-binaries\n"
+            "Qt/PySide6 许可：https://doc.qt.io/qtforpython-6/licenses.html\n\n"
+            "如使用其他 FFmpeg 构建，请向分发者索取对应版本的许可证及源码信息。",
+        )
 
     # ---- 关闭 --------------------------------------------------------
     def closeEvent(self, event):  # noqa: N802 - Qt 命名

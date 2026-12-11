@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,9 +25,14 @@ def no_window_kwargs() -> dict:
 
 
 def _candidate(name: str, custom_dir: str = "") -> str | None:
-    """在自定义目录或系统 PATH 中查找可执行文件。"""
-    if custom_dir:
-        base = Path(custom_dir) / name
+    """依次在自定义目录、打包目录和系统 PATH 中查找可执行文件。"""
+    directories = [Path(custom_dir)] if custom_dir else []
+    if getattr(sys, "frozen", False):
+        bundle_dir = getattr(sys, "_MEIPASS", None)
+        if bundle_dir:
+            directories.append(Path(bundle_dir))
+    for directory in directories:
+        base = directory / name
         for candidate in (base, base.with_suffix(".exe")):
             if candidate.is_file():
                 return str(candidate)

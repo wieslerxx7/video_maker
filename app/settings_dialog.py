@@ -1,6 +1,8 @@
 """字幕识别相关的设置对话框。"""
 from __future__ import annotations
 
+import sys
+
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -34,11 +36,16 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("设置")
         self.setMinimumWidth(460)
         self._config = config
+        frozen = getattr(sys, "frozen", False)
 
         self.engine_combo = QComboBox()
-        self.engine_combo.addItem("FunASR 中文（准确率最高）", "funasr")
-        self.engine_combo.addItem("本地 Whisper（faster-whisper）", "faster_whisper")
-        self.engine_combo.addItem("OpenAI 兼容 API 端点", "api")
+        if not frozen:
+            self.engine_combo.addItem("FunASR 中文（准确率最高）", "funasr")
+            self.engine_combo.addItem("本地 Whisper（faster-whisper）", "faster_whisper")
+        self.engine_combo.addItem(
+            "OpenAI 兼容 API 端点（需自行提供服务）" if frozen
+            else "OpenAI 兼容 API 端点", "api"
+        )
         engine_index = self.engine_combo.findData(config.engine)
         self.engine_combo.setCurrentIndex(engine_index if engine_index >= 0 else 0)
 
@@ -84,7 +91,9 @@ class SettingsDialog(QDialog):
         self.model_edit.setPlaceholderText("whisper-1")
 
         self.ffmpeg_edit = QLineEdit(config.ffmpeg_dir)
-        self.ffmpeg_edit.setPlaceholderText("留空则使用系统 PATH")
+        self.ffmpeg_edit.setPlaceholderText(
+            "留空则使用内置 FFmpeg" if frozen else "留空则使用系统 PATH"
+        )
         browse_btn = QPushButton("浏览…")
         browse_btn.clicked.connect(self._browse_ffmpeg)
         ffmpeg_row = QHBoxLayout()
@@ -96,10 +105,11 @@ class SettingsDialog(QDialog):
         form = QFormLayout()
         form.addRow("识别引擎", self.engine_combo)
         form.addRow("识别语言", self.language_combo)
-        form.addRow("FunASR 模型", self.funasr_model_combo)
-        form.addRow("Whisper 模型", self.whisper_model_edit)
-        form.addRow("Whisper 设备", self.whisper_device_combo)
-        form.addRow("Whisper 计算类型", self.whisper_compute_combo)
+        if not frozen:
+            form.addRow("FunASR 模型", self.funasr_model_combo)
+            form.addRow("Whisper 模型", self.whisper_model_edit)
+            form.addRow("Whisper 设备", self.whisper_device_combo)
+            form.addRow("Whisper 计算类型", self.whisper_compute_combo)
         form.addRow("API 端点地址", self.api_base_edit)
         form.addRow("API 密钥", self.api_key_edit)
         form.addRow("API 模型名", self.model_edit)
