@@ -85,6 +85,7 @@ class MainWindow(QMainWindow):
         self._countdown: CountdownOverlay | None = None
         self._pending_record: dict | None = None
         self._record_minimized = False
+        self._editor_window = None
 
         self._build_ui()
         self._update_controls()
@@ -215,6 +216,9 @@ class MainWindow(QMainWindow):
         self.settings_btn.clicked.connect(self._on_settings)
         self.about_btn = QPushButton("关于与许可")
         self.about_btn.clicked.connect(self._on_about)
+        self.editor_btn = QPushButton("视频剪辑…")
+        self.editor_btn.clicked.connect(self._open_editor)
+        action_row.addWidget(self.editor_btn)
         action_row.addWidget(self.settings_btn)
         action_row.addWidget(self.about_btn)
         action_row.addStretch(1)
@@ -241,6 +245,7 @@ class MainWindow(QMainWindow):
         self.res_combo.setEnabled(not busy)
         self.quality_combo.setEnabled(not busy)
         self.settings_btn.setEnabled(not busy)
+        self.editor_btn.setEnabled(ffmpeg_ok and not busy)
 
         if self._mode == "transcode":
             self.transcode_btn.setText("取消转码")
@@ -699,6 +704,21 @@ class MainWindow(QMainWindow):
             self._refresh_ready_status()
             self._update_controls()
 
+    def _open_editor(self) -> None:
+        if self._ffmpeg is None:
+            QMessageBox.warning(self, "无法打开剪辑器", "请先配置 FFmpeg。")
+            return
+        if self._editor_window is None:
+            from .editor_window import EditorWindow
+
+            initial_video = self._input_path if self._has_video else ""
+            self._editor_window = EditorWindow(
+                self._ffmpeg, initial_video=initial_video, parent=self
+            )
+        self._editor_window.show()
+        self._editor_window.raise_()
+        self._editor_window.activateWindow()
+
     def _on_about(self) -> None:
         QMessageBox.information(
             self, "关于与许可",
@@ -712,6 +732,11 @@ class MainWindow(QMainWindow):
 
     # ---- 关闭 --------------------------------------------------------
     def closeEvent(self, event):  # noqa: N802 - Qt 命名
+        if self._editor_window is not None and self._editor_window.isVisible():
+            self._editor_window.close()
+            if self._editor_window.isVisible():
+                event.ignore()
+                return
         if self._countdown is not None:
             self._countdown.close()
             self._countdown = None

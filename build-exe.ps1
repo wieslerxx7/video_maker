@@ -69,6 +69,21 @@ foreach ($device in @("gdigrab", "dshow")) {
         throw "FFmpeg is missing the required capture device: $device"
     }
 }
+$filters = (& $ffmpeg -hide_banner -filters 2>&1) -join "`n"
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not query FFmpeg filters: $ffmpeg"
+}
+foreach ($filter in @(
+    "trim", "atrim", "setpts", "asetpts", "settb", "setsar",
+    "concat", "xfade", "acrossfade", "fade", "tpad", "overlay",
+    "atempo", "volume", "amix", "anull", "anullsrc",
+    "aresample", "aformat", "apad", "adelay",
+    "scale", "pad", "fps", "format"
+)) {
+    if ($filters -notmatch ("(?m)^[ \t]*[TSC.]{2,3}[ \t]+" + [regex]::Escape($filter) + "(?:[ \t]|$)")) {
+        throw "FFmpeg is missing the required export filter: $filter"
+    }
+}
 
 if (-not $FFmpegBinDir) {
     $binDir = Join-Path $PSScriptRoot "vendor\ffmpeg\bin"
