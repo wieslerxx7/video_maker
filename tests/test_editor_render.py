@@ -14,7 +14,9 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QGraphicsRectItem
 
 from app.core.editor_project import EditorProject, VideoClip, probe_media
 from app.core.editor_render import (
@@ -24,6 +26,7 @@ from app.core.editor_render import (
     render_project,
 )
 from app.core.ffmpeg_utils import no_window_kwargs
+from app.widgets.editor_timeline import EditorTimeline
 
 ROOT = Path(__file__).resolve().parents[1]
 FFMPEG = ROOT / "vendor" / "ffmpeg" / "bin" / "ffmpeg.exe"
@@ -98,7 +101,7 @@ class EditorRenderTests(unittest.TestCase):
         if not FFMPEG.is_file() or not FFPROBE.is_file():
             raise unittest.SkipTest("The vendored FFmpeg/FFprobe are required")
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        cls.application = QGuiApplication.instance() or QGuiApplication([])
+        cls.application = QApplication.instance() or QApplication([])
         cls.root = ROOT / f".editor-render-fixtures-{uuid4().hex}"
         cls.root.mkdir()
         cls.addClassCleanup(shutil.rmtree, cls.root, ignore_errors=True)
@@ -163,6 +166,45 @@ class EditorRenderTests(unittest.TestCase):
 
     def assert_clean(self, path: Path) -> None:
         self.assertEqual(list(path.parent.glob(f".{path.stem}.render-*")), [])
+
+    def test_dragging_second_video_to_front_changes_exported_frame_order(self) -> None:
+        project = self.project()
+        project, red = project.add_video(self.sources["red"].id, source_out=0.6)
+        project, blue = project.add_video(self.sources["blue"].id, source_out=0.6)
+        timeline = EditorTimeline(project)
+        timeline.resize(700, 300)
+        timeline.show()
+        self.application.processEvents()
+        try:
+            def clip_center(clip_id: str):
+                item = next(
+                    item for item in timeline.scene().items()
+                    if isinstance(item, QGraphicsRectItem)
+                    and item.data(0) == ("video", clip_id, "body")
+                )
+                return timeline.mapFromScene(item.sceneBoundingRect().center())
+
+            target = timeline.viewport()
+            QTest.mousePress(
+                target, Qt.MouseButton.LeftButton, pos=clip_center(blue.id),
+            )
+            QTest.mouseMove(target, pos=clip_center(red.id))
+            QTest.mouseRelease(
+                target, Qt.MouseButton.LeftButton, pos=clip_center(red.id),
+            )
+            self.application.processEvents()
+            self.assertEqual(
+                [clip.id for clip in timeline.project.video_clips],
+                [blue.id, red.id],
+            )
+            output = self.output("reordered")
+            render_project(timeline.project, output, preview_size=(160, 90))
+            self.assert_duration(output, 1.2)
+            self.assertGreater(_pixel(_frame(output, 0.2))[2], 190)
+            self.assertGreater(_pixel(_frame(output, 0.9))[0], 190)
+            self.assert_clean(output)
+        finally:
+            timeline.close()
 
     def test_hard_cut_speed_pitch_unicode_source_and_short_audio_padding(self) -> None:
         project = self.project()

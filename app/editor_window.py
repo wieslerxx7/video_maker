@@ -4,7 +4,7 @@ from __future__ import annotations
 from tempfile import TemporaryDirectory
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QThread, Qt, QUrl, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
@@ -58,6 +58,52 @@ def _time_spin() -> QDoubleSpinBox:
     return field
 
 
+class VideoImportWorker(QThread):
+    """Probe selected videos off the UI thread, reporting completed files."""
+
+    current_file = Signal(int, int, str)
+    progress = Signal(int)
+    completed = Signal(object, str, object, bool)
+
+    def __init__(
+        self, project: EditorProject, paths: list[str], ffprobe: str,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.project = project
+        self.paths = paths
+        self.ffprobe = ffprobe
+
+    def run(self) -> None:
+        updated = self.project
+        last_id = ""
+        errors: list[tuple[str, str]] = []
+        processed = 0
+        for index, path in enumerate(self.paths, start=1):
+            if self.isInterruptionRequested():
+                break
+            self.current_file.emit(index, len(self.paths), path)
+            try:
+                resolved = Path(path).resolve()
+                source = next(
+                    (item for item in updated.media if item.path == resolved), None
+                )
+                staged = updated
+                if source is None:
+                    staged, source = staged.import_media(path, self.ffprobe)
+                staged, clip = staged.add_video(source.id)
+            except (ValueError, OSError, RuntimeError) as exc:
+                errors.append((path, str(exc)))
+            else:
+                updated, last_id = staged, clip.id
+            self.progress.emit(index)
+            processed = index
+        self.completed.emit(
+            updated, last_id, errors,
+            self.isInterruptionRequested() and processed < len(self.paths),
+        )
+
+
 class EditorWindow(QMainWindow):
     """Edit a separate project without changing the existing main-window tasks."""
 
@@ -78,6 +124,10 @@ class EditorWindow(QMainWindow):
         self._preview_project: EditorProject | None = None
         self._showing_preview = False
         self._closing = False
+        self._import_worker: VideoImportWorker | None = None
+        self._import_result: (
+            tuple[EditorProject, str, list[tuple[str, str]], bool] | None
+        ) = None
         self._build_ui()
         self._connect()
         self._on_project_changed(self.timeline.project)
@@ -108,6 +158,17 @@ class EditorWindow(QMainWindow):
             file_row.addWidget(button)
         file_row.addStretch(1)
         root.addLayout(file_row)
+
+        import_row = QHBoxLayout()
+        self.import_label = QLabel()
+        self.import_progress = QProgressBar()
+        self.import_progress.setFormat("已处理 %v / %m 个视频")
+        self.import_progress.hide()
+        self.cancel_import_btn = QPushButton("取消导入")
+        import_row.addWidget(self.import_label)
+        import_row.addWidget(self.import_progress, 1)
+        import_row.addWidget(self.cancel_import_btn)
+        root.addLayout(import_row)
 
         top = QSplitter(Qt.Orientation.Horizontal)
         assets = QWidget()
@@ -207,6 +268,7 @@ class EditorWindow(QMainWindow):
         self.save_btn.clicked.connect(self._save_project)
         self.save_as_btn.clicked.connect(self._save_project_as)
         self.import_video_btn.clicked.connect(self._import_videos)
+        self.cancel_import_btn.clicked.connect(self._cancel_video_import)
         self.import_audio_btn.clicked.connect(self._import_audios)
         self.asset_list.currentItemChanged.connect(self._on_asset_selected)
         self.add_video_btn.clicked.connect(self._add_selected_video)
@@ -294,7 +356,7 @@ class EditorWindow(QMainWindow):
         self.setWindowTitle(f"视频剪辑{suffix}{dirty}")
 
     def _update_controls(self, *_args) -> None:
-        busy = self._render_worker is not None
+        busy = self._render_worker is not None or self._import_worker is not None
         media = self._selected_media()
         self.add_video_btn.setEnabled(not busy and media is not None and media.has_video)
         self.add_audio_btn.setEnabled(
@@ -319,7 +381,11 @@ class EditorWindow(QMainWindow):
         has_video = bool(self.project.video_clips)
         self.preview_btn.setEnabled(not busy and has_video)
         self.export_btn.setEnabled(not busy and has_video)
-        self.cancel_btn.setEnabled(busy)
+        self.cancel_btn.setEnabled(self._render_worker is not None)
+        self.cancel_import_btn.setEnabled(
+            self._import_worker is not None
+            and not self._import_worker.isInterruptionRequested()
+        )
         self.preview_btn.setText(
             "播放成片预览" if self._preview_project == self.project and self._preview_path
             else "生成成片预览"
@@ -418,24 +484,79 @@ class EditorWindow(QMainWindow):
         self._add_videos(paths)
 
     def _add_videos(self, paths: list[str]) -> None:
-        updated = self.project
-        last_id = ""
-        for path in paths:
-            try:
-                source = next(
-                    (item for item in updated.media if item.path == Path(path).resolve()),
-                    None,
-                )
-                staged = updated
-                if source is None:
-                    staged, source = staged.import_media(path, self._ffmpeg.ffprobe)
-                staged, clip = staged.add_video(source.id)
-            except (ProjectValidationError, MissingMediaError, MediaProbeError) as exc:
-                self._show_error(f"无法导入视频 {path}：\n{exc}")
-                continue
-            updated, last_id = staged, clip.id
-        if updated != self.project and self.timeline.apply_project(updated, "导入视频素材"):
+        if not paths:
+            return
+        if self._import_worker is not None or self._render_worker is not None:
+            self.status_label.setText("请等待当前任务结束后再导入视频。")
+            return
+        worker = VideoImportWorker(self.project, paths, self._ffmpeg.ffprobe, self)
+        worker.current_file.connect(self._on_video_import_file)
+        worker.progress.connect(self._on_video_import_progress)
+        worker.completed.connect(self._on_video_import_result)
+        worker.finished.connect(self._on_video_import_finished)
+        self._import_worker = worker
+        self._import_result = None
+        self.import_progress.setRange(0, len(paths) if len(paths) > 1 else 0)
+        self.import_progress.setFormat("已处理 %v / %m 个视频")
+        self.import_progress.setValue(0)
+        self.import_progress.show()
+        self.import_label.setText(f"准备导入 {len(paths)} 个视频…")
+        self.status_label.setText("正在读取视频信息…")
+        self._update_controls()
+        worker.start()
+
+    def _on_video_import_file(self, index: int, total: int, path: str) -> None:
+        self.import_label.setText(
+            f"正在导入 {index}/{total}：{Path(path).name}"
+        )
+        self.import_label.setToolTip(path)
+        self.status_label.setText(f"正在分析视频 {index}/{total}：{Path(path).name}")
+
+    def _on_video_import_progress(self, completed: int) -> None:
+        if self.import_progress.maximum() == 0:
+            self.import_progress.setRange(0, 1)
+        self.import_progress.setValue(completed)
+
+    def _on_video_import_result(
+        self, updated: EditorProject, last_id: str,
+        errors: list[tuple[str, str]], cancelled: bool,
+    ) -> None:
+        self._import_result = (updated, last_id, errors, cancelled)
+
+    def _on_video_import_finished(self) -> None:
+        worker = self._import_worker
+        self._import_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        result = self._import_result
+        self._import_result = None
+        self._update_controls()
+        if result is None:
+            self._show_error("视频导入任务未返回结果，项目未被修改。")
+            return
+        updated, last_id, errors, cancelled = result
+        imported = len(updated.video_clips) - len(self.project.video_clips)
+        if updated != self.project and self.timeline.apply_project(
+            updated, "导入视频素材"
+        ):
             self.timeline.select_item("video", last_id)
+        summary = f"已导入 {imported} 个视频"
+        if errors:
+            summary += f"，失败 {len(errors)} 个"
+        if cancelled:
+            summary += "，已取消剩余文件"
+        self.import_label.setText(summary)
+        self.import_label.setToolTip("")
+        self.status_label.setText(summary)
+        if errors:
+            details = "\n\n".join(f"{path}：\n{message}" for path, message in errors)
+            QMessageBox.warning(self, "部分视频导入失败", details)
+
+    def _cancel_video_import(self) -> None:
+        if self._import_worker is not None:
+            self._import_worker.requestInterruption()
+            self.cancel_import_btn.setEnabled(False)
+            self.status_label.setText("正在取消导入，当前文件探测结束后停止…")
 
     def _import_audios(self) -> None:
         if not self.project.video_clips:
@@ -631,7 +752,7 @@ class EditorWindow(QMainWindow):
         self._start_render(preview=False)
 
     def _start_render(self, *, preview: bool) -> None:
-        if self._render_worker is not None:
+        if self._render_worker is not None or self._import_worker is not None:
             return
         if not self.project.video_clips:
             self._show_error("请先在时间轴上添加视频。")
@@ -820,6 +941,14 @@ class EditorWindow(QMainWindow):
         return True
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        if self._import_worker is not None:
+            QMessageBox.information(
+                self, "正在导入视频",
+                "请先等待导入结束，或点击「取消导入」。"
+                "取消会在当前文件探测结束后生效。",
+            )
+            event.ignore()
+            return
         if self._render_worker is not None and self._render_worker.isRunning():
             answer = QMessageBox.question(
                 self, "取消渲染？", "正在渲染，关闭剪辑窗口将取消当前任务。确定关闭吗？",

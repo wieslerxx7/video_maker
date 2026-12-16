@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -11,8 +12,10 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QGroupBox
 
+import main as entrypoint
 from app.core.config import AppConfig
 from app.core.ffmpeg_utils import detect_ffmpeg
 from app.main_window import MainWindow
@@ -110,6 +113,50 @@ class PortableTests(unittest.TestCase):
             self.assertEqual(group.title(), "转码设置")
         finally:
             window.close()
+
+    def test_entrypoint_loads_supplied_icon_from_source_and_bundle(self) -> None:
+        source_main = Path(entrypoint.__file__).resolve()
+        source_icon = source_main.with_name("screenshot_348.png")
+        expected = QIcon(str(source_icon)).pixmap(64, 64).toImage()
+        self.assertFalse(expected.isNull())
+        original_icon = self.app.windowIcon()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                bundle = Path(directory)
+                shutil.copyfile(source_icon, bundle / source_icon.name)
+                for frozen, script in ((False, source_main), (True, bundle / "main.py")):
+                    with (
+                        self.subTest(frozen=frozen),
+                        patch.object(sys, "frozen", frozen, create=True),
+                        patch.object(entrypoint, "__file__", str(script)),
+                        patch.object(entrypoint, "QApplication", return_value=self.app),
+                        patch.object(entrypoint, "MainWindow"),
+                        patch.object(self.app, "exec", return_value=0),
+                    ):
+                        self.app.setWindowIcon(QIcon())
+                        with self.assertRaises(SystemExit) as result:
+                            entrypoint.main()
+                        self.assertEqual(result.exception.code, 0)
+                        self.assertEqual(
+                            self.app.windowIcon().pixmap(64, 64).toImage(), expected
+                        )
+        finally:
+            self.app.setWindowIcon(original_icon)
+
+    def test_entrypoint_reports_missing_icon_instead_of_silent_fallback(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(entrypoint, "__file__", str(Path(directory) / "main.py")),
+            patch.object(entrypoint, "QApplication", return_value=self.app),
+            patch.object(entrypoint, "MainWindow") as window,
+            patch.object(entrypoint.QMessageBox, "critical") as error,
+        ):
+            with self.assertRaises(SystemExit) as result:
+                entrypoint.main()
+        self.assertEqual(result.exception.code, 1)
+        window.assert_not_called()
+        error.assert_called_once()
+        self.assertIn("screenshot_348.png", error.call_args.args[2])
 
 
 if __name__ == "__main__":

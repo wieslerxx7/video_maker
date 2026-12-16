@@ -5,7 +5,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF, QUndoCommand, QUndoStack
 from PySide6.QtWidgets import (
     QGraphicsItem,
@@ -25,6 +25,8 @@ _ROW_GAP = 9
 _HANDLE_WIDTH = 8
 _MIN_ZOOM = 12.0
 _MAX_ZOOM = 400.0
+_SCROLL_MARGIN = 32
+_SCROLL_STEP = 28
 
 
 @dataclass
@@ -34,6 +36,7 @@ class _Drag:
     part: str
     press_time: float
     current_time: float
+    viewport_pos: QPoint
 
 
 class _ProjectEdit(QUndoCommand):
@@ -99,6 +102,9 @@ class EditorTimeline(QGraphicsView):
         self.setMinimumHeight(175)
         self.undo_stack = QUndoStack(self)
         self.edit_error.connect(self.error.emit)
+        self._drag_scroll_timer = QTimer(self)
+        self._drag_scroll_timer.setInterval(30)
+        self._drag_scroll_timer.timeout.connect(self._auto_scroll_drag)
         self._render()
 
     @property
@@ -292,6 +298,7 @@ class EditorTimeline(QGraphicsView):
         self._project = project
         self._selected = selection if self._contains(project, selection) else None
         self._playhead = min(self._playhead, project.duration)
+        self._drag_scroll_timer.stop()
         self._drag = None
         self._render()
         self.project_changed.emit(project)
@@ -354,7 +361,7 @@ class EditorTimeline(QGraphicsView):
                 f"Timeline: {placement.start:.2f}–{placement.end:.2f} s\n"
                 f"Source: {clip.source_in:.2f}–{clip.source_out:.2f} s\n"
                 f"Speed: {clip.speed:g}×  Volume: {clip.volume:g}\n"
-                "Drag body to reorder; drag edges to trim"
+                "拖动片段主体到另一视频上调整顺序；拖动两端裁切"
             )
             self._add_clip(
                 "video", clip.id, placement.start, placement.end,
@@ -560,7 +567,35 @@ class EditorTimeline(QGraphicsView):
                 if drag.kind == "transition":
                     y = self._video_y
                 painter.setPen(QPen(QColor("#f6d184"), 2, Qt.PenStyle.DashLine))
-                if drag.part == "body" and drag.kind in ("audio", "text"):
+                if drag.part == "body" and drag.kind == "video":
+                    index = self._video_insert_index(drag)
+                    original = self._project.video_clips
+                    if index != next(
+                        i for i, clip in enumerate(original) if clip.id == drag.item_id
+                    ):
+                        remaining = [
+                            clip for clip in original if clip.id != drag.item_id
+                        ]
+                        placements = {
+                            place.clip_id: place
+                            for place in self._project.video_placements
+                        }
+                        boundary = (
+                            placements[remaining[index].id].start
+                            if index < len(remaining)
+                            else placements[remaining[-1].id].end
+                        )
+                        x = self._x(boundary)
+                        painter.setPen(QPen(QColor("#f6d184"), 3))
+                        painter.drawLine(
+                            QPointF(x, y - 5), QPointF(x, y + _ROW_HEIGHT + 5),
+                        )
+                        painter.setBrush(QColor("#f6d184"))
+                        painter.drawPolygon(QPolygonF([
+                            QPointF(x - 6, y - 6), QPointF(x + 6, y - 6),
+                            QPointF(x, y),
+                        ]))
+                elif drag.part == "body" and drag.kind in ("audio", "text"):
                     clips = (
                         self._project.audio_clips if drag.kind == "audio"
                         else self._project.text_overlays
@@ -624,6 +659,69 @@ class EditorTimeline(QGraphicsView):
             item = item.parentItem()
         return None
 
+    def _video_insert_index(self, drag: _Drag) -> int:
+        original = self._project.video_clips
+        hit = self._hit(drag.viewport_pos)
+        if hit is not None and hit[0] == "video":
+            return next(
+                i for i, clip in enumerate(original) if clip.id == hit[1]
+            )
+        placements = self._project.video_placements
+        for index, (clip, place) in enumerate(zip(original, placements)):
+            if clip.id != drag.item_id and place.start <= drag.current_time < place.end:
+                return index
+        remaining = [
+            place for clip, place in zip(original, placements)
+            if clip.id != drag.item_id
+        ]
+        return next(
+            (i for i, place in enumerate(remaining)
+             if drag.current_time < place.start),
+            len(remaining),
+        )
+
+    def _scroll_direction(self, pos: QPoint) -> int:
+        margin = min(_SCROLL_MARGIN, max(1, self.viewport().width() // 4))
+        if pos.x() < margin:
+            return -1
+        if pos.x() >= self.viewport().width() - margin:
+            return 1
+        return 0
+
+    def _update_drag_scroll(self) -> None:
+        drag = self._drag
+        if drag is None or drag.kind != "video" or drag.part != "body" or (
+            not self.isEnabled() or not self.isVisible()
+        ):
+            self._drag_scroll_timer.stop()
+            return
+        if abs(drag.current_time - drag.press_time) * self._pixels_per_second < 3:
+            self._drag_scroll_timer.stop()
+            return
+        direction = self._scroll_direction(drag.viewport_pos)
+        bar = self.horizontalScrollBar()
+        if direction < 0 and bar.value() > bar.minimum() or (
+            direction > 0 and bar.value() < bar.maximum()
+        ):
+            self._drag_scroll_timer.start()
+        else:
+            self._drag_scroll_timer.stop()
+
+    def _auto_scroll_drag(self) -> None:
+        drag = self._drag
+        if drag is None or not self.isEnabled() or not self.isVisible():
+            self._drag_scroll_timer.stop()
+            return
+        direction = self._scroll_direction(drag.viewport_pos)
+        bar = self.horizontalScrollBar()
+        previous = bar.value()
+        bar.setValue(previous + direction * _SCROLL_STEP)
+        if bar.value() == previous:
+            self._drag_scroll_timer.stop()
+            return
+        drag.current_time = self._time_at(self.mapToScene(drag.viewport_pos).x())
+        self.scene().update()
+
     def _seek(self, seconds: float) -> None:
         self.set_playhead(seconds)
         self.seek_requested.emit(self._playhead)
@@ -633,20 +731,22 @@ class EditorTimeline(QGraphicsView):
             super().mousePressEvent(event)
             return
         self.setFocus()
-        point = self.mapToScene(event.position().toPoint())
+        self._drag_scroll_timer.stop()
+        pos = event.position().toPoint()
+        point = self.mapToScene(pos)
         seconds = self._time_at(point.x())
         if point.y() < _RULER_HEIGHT:
-            self._drag = _Drag("ruler", None, "playhead", seconds, seconds)
+            self._drag = _Drag("ruler", None, "playhead", seconds, seconds, pos)
             self._seek(seconds)
         else:
-            hit = self._hit(event.position().toPoint())
+            hit = self._hit(pos)
             if hit is None:
                 self.select_item(None)
                 self._seek(seconds)
             else:
                 kind, item_id, part = hit
                 self.select_item(kind, item_id)
-                self._drag = _Drag(kind, item_id, part, seconds, seconds)
+                self._drag = _Drag(kind, item_id, part, seconds, seconds, pos)
         event.accept()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
@@ -659,12 +759,15 @@ class EditorTimeline(QGraphicsView):
             )
             super().mouseMoveEvent(event)
             return
-        seconds = self._time_at(self.mapToScene(event.position().toPoint()).x())
+        self._drag.viewport_pos = event.position().toPoint()
+        seconds = self._time_at(self.mapToScene(self._drag.viewport_pos).x())
         self._drag.current_time = seconds
         if self._drag.part == "playhead":
             if max(0.0, min(seconds, self._project.duration)) != self._playhead:
                 self._seek(seconds)
         else:
+            if self._drag.kind == "video" and self._drag.part == "body":
+                self._update_drag_scroll()
             self.scene().update()
         event.accept()
 
@@ -673,33 +776,32 @@ class EditorTimeline(QGraphicsView):
             super().mouseReleaseEvent(event)
             return
         drag = self._drag
+        self._drag_scroll_timer.stop()
+        drag.viewport_pos = event.position().toPoint()
         drag.current_time = self._time_at(
-            self.mapToScene(event.position().toPoint()).x()
+            self.mapToScene(drag.viewport_pos).x()
         )
         self._drag = None
         if drag.part == "playhead":
             if max(0.0, min(drag.current_time, self._project.duration)) != self._playhead:
                 self._seek(drag.current_time)
-        elif abs(drag.current_time - drag.press_time) * self._pixels_per_second >= 3:
+        elif abs(drag.current_time - drag.press_time) * self._pixels_per_second >= 3 or (
+            drag.kind == "video" and drag.part == "body"
+            and self._video_insert_index(drag) != next(
+                i for i, clip in enumerate(self._project.video_clips)
+                if clip.id == drag.item_id
+            )
+        ):
             self._commit_drag(drag)
         self.scene().update()
         event.accept()
 
     def _reordered_video(
-        self, item_id: str, drop_time: float,
+        self, item_id: str, new_index: int,
     ) -> tuple[EditorProject, int]:
         original = self._project.video_clips
-        positions = dict(zip(
-            (clip.id for clip in original), self._project.video_placements,
-        ))
         dragged = next(clip for clip in original if clip.id == item_id)
         remaining = [clip for clip in original if clip.id != item_id]
-        new_index = next((
-            i for i, clip in enumerate(remaining)
-            if drop_time < (
-                positions[clip.id].start + positions[clip.id].end
-            ) / 2
-        ), len(remaining))
         if original.index(dragged) == new_index:
             return self._project, 0
         order = remaining[:new_index] + [dragged] + remaining[new_index:]
@@ -727,7 +829,7 @@ class EditorTimeline(QGraphicsView):
             if drag.part == "body":
                 try:
                     updated, removed = self._reordered_video(
-                        item_id, drag.current_time,
+                        item_id, self._video_insert_index(drag),
                     )
                 except ProjectValidationError as exc:
                     self.edit_error.emit(f"Reorder video clips: {exc}")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -168,6 +169,120 @@ class EditorTimelineTests(unittest.TestCase):
             ["v2", "v3", "v1"],
         )
 
+    def test_two_video_clips_reorder_in_both_directions_at_target_center(self) -> None:
+        initial = replace(self.initial, video_clips=self.initial.video_clips[:2])
+        self.timeline.set_project(initial)
+        self.drag_to("video", "v2", "body", 2)
+        self.assertEqual(
+            [clip.id for clip in self.timeline.project.video_clips], ["v2", "v1"],
+        )
+        self.assertEqual(self.timeline.selected_item, ("video", "v2"))
+        self.assertEqual(self.timeline.project.audio_clips, initial.audio_clips)
+        self.assertEqual(self.timeline.project.text_overlays, initial.text_overlays)
+        self.assertEqual(self.timeline.undo_stack.count(), 1)
+        self.timeline.undo_stack.undo()
+        self.assertEqual(self.timeline.project, initial)
+        self.timeline.undo_stack.redo()
+        self.assertEqual(
+            [clip.id for clip in self.timeline.project.video_clips], ["v2", "v1"],
+        )
+        self.timeline.undo_stack.undo()
+
+        self.drag_to("video", "v1", "body", 6)
+        self.assertEqual(
+            [clip.id for clip in self.timeline.project.video_clips], ["v2", "v1"],
+        )
+        self.assertEqual(self.timeline.selected_item, ("video", "v1"))
+        self.timeline.undo_stack.undo()
+        self.assertEqual(self.timeline.project, initial)
+
+        count = self.timeline.undo_stack.count()
+        self.drag_by("video", "v2", "body", -0.25)
+        self.assertEqual(self.timeline.project, initial)
+        self.assertEqual(self.timeline.undo_stack.count(), count)
+
+    def test_drag_across_scrolled_long_timeline_reorders_video(self) -> None:
+        long_source = replace(
+            self.initial.media[0], duration=120, video_duration=120,
+        )
+        project = replace(
+            self.initial,
+            media=(long_source, self.initial.media[1]),
+            video_clips=(
+                replace(self.initial.video_clips[0], source_out=80),
+                replace(self.initial.video_clips[1], source_out=5),
+            ),
+            audio_clips=(), text_overlays=(),
+        )
+        self.timeline.set_project(project)
+        self.timeline.resize(360, 300)
+        self.timeline.set_zoom(12)
+        self.app.processEvents()
+        bar = self.timeline.horizontalScrollBar()
+        self.assertGreater(bar.maximum(), 500)
+        bar.setValue(round(
+            self.rect("video", "v2").center().x()
+            - self.timeline.viewport().width() / 2
+        ))
+        self.app.processEvents()
+        start = self.point("video", "v2")
+        self.assertTrue(self.timeline.viewport().rect().contains(start))
+        target = self.timeline.viewport()
+        QTest.mousePress(target, Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(target, pos=QPoint(2, start.y()))
+        before_scroll = bar.value()
+        deadline = time.monotonic() + 5
+        while bar.value() > bar.minimum() and time.monotonic() < deadline:
+            QTest.qWait(30)
+        self.assertLess(bar.value(), before_scroll)
+        self.assertEqual(bar.value(), bar.minimum())
+        end = self.timeline.mapFromScene(QPointF(
+            self.scene_x(1), self.rect("video", "v1").center().y(),
+        ))
+        QTest.mouseRelease(target, Qt.MouseButton.LeftButton, pos=end)
+        self.app.processEvents()
+        self.assertEqual(
+            [clip.id for clip in self.timeline.project.video_clips], ["v2", "v1"],
+        )
+        self.timeline.undo_stack.undo()
+        self.assertEqual(self.timeline.project, project)
+
+        start = self.timeline.mapFromScene(QPointF(
+            self.scene_x(1), self.rect("video", "v1").center().y(),
+        ))
+        self.assertTrue(target.rect().contains(start))
+        QTest.mousePress(target, Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(target, pos=QPoint(target.width() - 2, start.y()))
+        before_scroll = bar.value()
+        deadline = time.monotonic() + 5
+        while bar.value() < bar.maximum() and time.monotonic() < deadline:
+            QTest.qWait(30)
+        self.assertGreater(bar.value(), before_scroll)
+        self.assertEqual(bar.value(), bar.maximum())
+        QTest.mouseRelease(
+            target, Qt.MouseButton.LeftButton, pos=self.point("video", "v2"),
+        )
+        self.app.processEvents()
+        self.assertEqual(
+            [clip.id for clip in self.timeline.project.video_clips], ["v2", "v1"],
+        )
+
+    def test_split_clip_is_reordered_independently_of_its_source(self) -> None:
+        project, right = self.initial.split_clip("v1", 2)
+        self.timeline.set_project(project)
+        self.drag_to("video", right.id, "body", 10)
+        self.assertEqual(
+            [clip.id for clip in self.timeline.project.video_clips],
+            ["v1", "v2", "v3", right.id],
+        )
+        self.assertEqual(
+            (self.timeline.project.get_video_clip(right.id).source_in,
+             self.timeline.project.get_video_clip(right.id).source_out),
+            (2, 4),
+        )
+        self.timeline.undo_stack.undo()
+        self.assertEqual(self.timeline.project, project)
+
     def test_imported_audio_and_text_move_and_trim_with_undo_redo(self) -> None:
         self.drag_by("audio", "a1", "body", 2)
         audio = self.timeline.project.audio_clips[0]
@@ -313,6 +428,18 @@ class EditorTimelineTests(unittest.TestCase):
         self.timeline.undo_stack.undo()
         self.assertEqual(self.timeline.project, initial)
         self.assertEqual(self.timeline.selected_item, ("transition", dissolve_id))
+
+    def test_reorder_with_incompatible_fade_keeps_project_and_history(self) -> None:
+        project = self.initial.set_dissolve("v2", 1).set_fades(
+            fade_in=3.5, fade_out=0,
+        )
+        self.timeline.set_project(project)
+        errors: list[str] = []
+        self.timeline.edit_error.connect(errors.append)
+        self.drag_to("video", "v1", "body", 9.5)
+        self.assertEqual(self.timeline.project, project)
+        self.assertEqual(self.timeline.undo_stack.count(), 0)
+        self.assertIn("fade overlaps dissolve", errors[-1])
 
     def test_split_invalid_edits_and_failed_delete_are_atomic(self) -> None:
         initial = self.initial.set_dissolve("v1", 1)
